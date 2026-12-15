@@ -2602,6 +2602,9 @@ class Envs:
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
+    # Hy4-flash at TP=4 on H20-3e: run its attention-sink layers on the Triton
+    # sparse-MLA kernels instead of 64-head-padded FlashMLA.
+    SGLANG_DSA_H20_SINK_TRITON = EnvBool(True)
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)

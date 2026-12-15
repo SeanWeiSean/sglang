@@ -655,6 +655,51 @@ def _resolve_dsa_triton_union(*, union: int, deterministic: bool) -> int:
     return union
 
 
+# The attention-sink route below is tuned and validated only for Hy4-flash at
+# TP=4 on H20-3e. Each (local heads, selection width) pair is a measured layer
+# type: DSA (8, 2048), DFly draft (8, 2176) and sliding window (16, 512). Exact
+# device names keep "NVIDIA H200" out.
+_H20_SINK_DEVICE_NAMES = frozenset({"NVIDIA H20-3e"})
+_H20_SINK_MODEL_ARCHS = frozenset({"HYV4FlashForConditionalGeneration"})
+_H20_SINK_SHAPES = frozenset({(8, 2048), (8, 2176), (16, 512)})
+_H20_SINK_DECODE_MAX_SPLITS = 16
+
+
+def _h20_sink_route_enabled(
+    *, model_arch: str, device_name: str, device_sm_major: int, deterministic: bool
+) -> bool:
+    # The route picks split-K and union by batch shape, so deterministic
+    # inference keeps FlashMLA's batch-invariant path.
+    return (
+        envs.SGLANG_DSA_H20_SINK_TRITON.get()
+        and model_arch in _H20_SINK_MODEL_ARCHS
+        and device_sm_major == 9
+        and device_name in _H20_SINK_DEVICE_NAMES
+        and not deterministic
+    )
+
+
+def _h20_sink_decode_kv_splits(
+    rows: int, width: int, num_sms: int, block_k: int
+) -> int:
+    """Split-K count for the H20 sink decode route. With at most 16 heads each
+    row is one head block, so a 6-row verify alone would occupy 6 of H20's 78
+    SMs. Short batches queue up to 5 workgroups per SM; at most 16 splits of
+    block_k-key tiles bound the reduce cost (H20-3e sweep)."""
+    max_splits = min(_H20_SINK_DECODE_MAX_SPLITS, max(1, width // block_k))
+    if rows <= 32:
+        wg_per_sm = 5
+    elif width >= 1024 and rows <= num_sms:
+        wg_per_sm = 2
+    else:
+        wg_per_sm = 1
+    target = wg_per_sm * num_sms
+    if rows >= target:
+        return 1
+    splits = min(target // rows, max_splits)
+    return 1 << (splits.bit_length() - 1)
+
+
 def _small_heads_prefill_enabled(
     device_sm_major,
     kv_cache_dtype,
@@ -1190,6 +1235,21 @@ class DeepseekSparseAttnBackend(
         else:
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
+        self._h20_sink_route = _is_cuda and _h20_sink_route_enabled(
+            model_arch=model_runner.model_config.hf_config.architectures[0],
+            device_name=torch.cuda.get_device_name(),
+            device_sm_major=self.device_sm_major,
+            deterministic=get_exec().deterministic.enable_deterministic_inference,
+        )
+        if self._h20_sink_route:
+            self._h20_num_sms = torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            logger.info(
+                "DSA: Hy4-flash attention-sink layers use the Triton sparse-MLA "
+                "kernels instead of 64-head-padded FlashMLA on this H20-3e; set "
+                "SGLANG_DSA_H20_SINK_TRITON=0 to disable."
+            )
         self.flashmla_sparse_head_padding = self._flashmla_sparse_head_padding(
             device_sm_major=self.device_sm_major,
             head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
@@ -3715,6 +3775,18 @@ class DeepseekSparseAttnBackend(
     ) -> torch.Tensor:
         # FlashMLA requires a supported query-head tile; TP can leave fewer heads.
         num_tokens, num_heads, head_dim = q_all.shape
+        if self._use_h20_sink_route(
+            q_all, kv_cache, v_head_dim, page_table_1, attn_sink
+        ):
+            return self._forward_h20_sink_small_heads(
+                q_all=q_all,
+                kv_cache=kv_cache,
+                v_head_dim=v_head_dim,
+                page_table_1=page_table_1,
+                sm_scale=sm_scale,
+                topk_length=topk_length,
+                attn_sink=attn_sink,
+            )
         use_small_heads = (
             allow_small_heads
             and self.sparse_prefill_small_heads
@@ -3799,6 +3871,105 @@ class DeepseekSparseAttnBackend(
             o = o[:, :num_heads, :]
 
         return o
+
+    # Set in __init__ (see `_h20_sink_route_enabled`); the class defaults keep
+    # backends built without __init__ on FlashMLA.
+    _h20_sink_route: bool = False
+    _h20_num_sms: int = 0
+    # Rows and rows x selection width up to which the split-K decode kernel
+    # beats the prefill kernel on H20-3e.
+    _H20_SINK_DECODE_MAX_ROWS = 256
+    _H20_SINK_DECODE_MAX_WORK = 512 * 1024
+    # Prefill union group per layer shape (H20-3e sweep): G=2 on DSA layers and
+    # G=4 (the 64-row tile) on sliding-window layers. DFly rows (width 2176) are
+    # not a power of two, which the union dedup needs.
+    _H20_SINK_UNION = {(8, 2048): 2, (16, 512): 4}
+
+    def _use_h20_sink_route(
+        self,
+        q_all: torch.Tensor,
+        kv_cache: torch.Tensor,
+        v_head_dim: int,
+        page_table_1: torch.Tensor,
+        attn_sink: Optional[torch.Tensor],
+    ) -> bool:
+        # FlashMLA's SM90 sparse kernel pads queries to 64 heads. With learnable
+        # sinks and TP=4 leaving Hy4-flash 8 or 16 local heads, 75-87.5% of its
+        # MMA work on compute-bound H20 is padding, and a 6-row speculative
+        # verify occupies only a few SMs because there is no split-K. The Triton
+        # kernels compute the real heads instead.
+        return (
+            self._h20_sink_route
+            and attn_sink is not None
+            and (q_all.shape[1], page_table_1.shape[-1]) in _H20_SINK_SHAPES
+            and q_all.shape[2] == 576
+            and v_head_dim == 512
+            and q_all.dtype == torch.bfloat16
+            and kv_cache.dtype == torch.bfloat16
+        )
+
+    def _forward_h20_sink_small_heads(
+        self,
+        q_all: torch.Tensor,
+        kv_cache: torch.Tensor,
+        v_head_dim: int,
+        page_table_1: torch.Tensor,
+        sm_scale: float,
+        topk_length: Optional[torch.Tensor],
+        attn_sink: torch.Tensor,
+    ) -> torch.Tensor:
+        num_tokens, num_heads, _ = q_all.shape
+        width = page_table_1.shape[-1]
+        if num_tokens == 0:
+            return q_all.new_empty((0, num_heads, v_head_dim))
+        # Same contract as `_forward_flashmla_sparse`.
+        if topk_length is not None and topk_length.shape[0] != num_tokens:
+            topk_length = None
+        if (
+            topk_length is not None
+            and self.dsa_index_topk is not None
+            and width < self.dsa_index_topk
+        ):
+            topk_length = topk_length.clamp(max=width)
+
+        if (
+            num_tokens <= self._H20_SINK_DECODE_MAX_ROWS
+            and num_tokens * width <= self._H20_SINK_DECODE_MAX_WORK
+        ):
+            from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
+                _PREFERRED_BLOCK_K,
+            )
+
+            return self._forward_triton_decode(
+                q_nope=q_all[..., :v_head_dim],
+                q_rope=q_all[..., v_head_dim:],
+                kv_cache=kv_cache if kv_cache.dim() == 3 else kv_cache.unsqueeze(1),
+                v_head_dim=v_head_dim,
+                page_table_1=page_table_1,
+                sm_scale=sm_scale,
+                lengths=topk_length,
+                attn_sink=attn_sink,
+                kv_splits=_h20_sink_decode_kv_splits(
+                    num_tokens, width, self._h20_num_sms, _PREFERRED_BLOCK_K
+                ),
+                # A hard scan bound, like FlashMLA's topk_length.
+                lengths_tail_invalid=False,
+            )
+
+        # Union ignores topk_length, which is exact here: Hy4-flash's index
+        # producers (`indexpool_expand`, `window_indices`) write -1 past each
+        # row's valid count.
+        return self._forward_triton_sparse_mla(
+            q_all=q_all,
+            kv_cache=kv_cache,
+            v_head_dim=v_head_dim,
+            page_table_1=page_table_1,
+            sm_scale=sm_scale,
+            topk_length=topk_length,
+            attn_sink=attn_sink,
+            union=self._H20_SINK_UNION.get((num_heads, width), 0),
+            max_union_rows=64,
+        )
 
     def q8kv8_born_fp8_q_eligible(
         self, forward_batch: ForwardBatch, num_heads: int
@@ -4174,6 +4345,10 @@ class DeepseekSparseAttnBackend(
         page_table_1: torch.Tensor,
         sm_scale: float,
         topk_length: Optional[torch.Tensor] = None,
+        *,
+        attn_sink: Optional[torch.Tensor] = None,
+        union: Optional[int] = None,
+        max_union_rows: int = 32,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla_prefill import (
             sparse_mla_prefill,
@@ -4183,8 +4358,10 @@ class DeepseekSparseAttnBackend(
         # graph runs attention eagerly between its segments while
         # get_is_capture_mode() stays set for the whole replay. Under real capture
         # the per-token path runs instead (same result); union is untested there.
-        capturing = torch.cuda.is_current_stream_capturing()
-        union = 0 if capturing else self.dsa_triton_union
+        if union is None:
+            union = self.dsa_triton_union
+        if torch.cuda.is_current_stream_capturing():
+            union = 0
 
         # Same contract as `_forward_flashmla_sparse`: metadata rows are expected
         # to match q rows; fall back to full-width compute if they ever diverge.
@@ -4199,6 +4376,8 @@ class DeepseekSparseAttnBackend(
             v_head_dim,
             topk_length=topk_length,
             union=union,
+            attn_sink=attn_sink,
+            max_union_rows=max_union_rows,
         )
 
     def _forward_flashinfer_sparse_mla(
@@ -4544,6 +4723,11 @@ class DeepseekSparseAttnBackend(
         v_head_dim: int,
         page_table_1: torch.Tensor,
         sm_scale: float,
+        *,
+        lengths: Optional[torch.Tensor] = None,
+        attn_sink: Optional[torch.Tensor] = None,
+        kv_splits: Optional[int] = None,
+        lengths_tail_invalid: bool = True,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
             triton_sparse_mla_decode_splitk,
@@ -4558,7 +4742,11 @@ class DeepseekSparseAttnBackend(
             indices=page_table_1.unsqueeze(1),
             sm_scale=sm_scale,
             d_v=v_head_dim,
+            kv_splits=kv_splits,
             workspace=workspace,
+            lengths=lengths,
+            attn_sink=attn_sink,
+            lengths_tail_invalid=lengths_tail_invalid,
         ).squeeze(0)
 
     def _forward_triton_dcp(
