@@ -244,6 +244,9 @@ class TestDSATritonSparseMLAPrefill(CustomTestCase):
                 idx = _overlapping_indices(T, topk, S, g)
                 idx[0] = -1
                 sink = _sink(h, seed=h)
+                fit_key = ("union", h, group, q.device.index)
+                if group > 0:
+                    _FIT_TILE.pop(fit_key, None)
                 out = sparse_mla_prefill(
                     q,
                     kv,
@@ -254,6 +257,8 @@ class TestDSATritonSparseMLAPrefill(CustomTestCase):
                     attn_sink=sink,
                     max_union_rows=64,
                 )
+                if group > 0:
+                    self.assertIn(fit_key, _FIT_TILE, "must exercise union kernel")
                 ref = _reference(q, kv, idx, attn_sink=sink)
                 _assert_matches(self, out, ref, f"sink h={h} union={group}")
                 self.assertEqual(out[0].abs().max().item(), 0.0)

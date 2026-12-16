@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -655,13 +656,14 @@ def _resolve_dsa_triton_union(*, union: int, deterministic: bool) -> int:
     return union
 
 
-# The attention-sink route below is tuned and validated only for Hy4-flash at
-# TP=4 on H20-3e. Each (local heads, selection width) pair is a measured layer
-# type: DSA (8, 2048), DFly draft (8, 2176) and sliding window (16, 512). Exact
-# device names keep "NVIDIA H200" out.
-_H20_SINK_DEVICE_NAMES = frozenset({"NVIDIA H20-3e"})
+# H20-family Hopper parts (78 SMs, compute-starved). Match the SKU boundary so
+# "NVIDIA H20" and "NVIDIA H20-3e" match while "NVIDIA H200" does not (same
+# pattern as fp8_utils._H20_NAME).
+_H20_SINK_DEVICE_NAME_RE = re.compile(r"NVIDIA H20($|[-\s])")
 _H20_SINK_MODEL_ARCHS = frozenset({"HYV4FlashForConditionalGeneration"})
-_H20_SINK_SHAPES = frozenset({(8, 2048), (8, 2176), (16, 512)})
+# SM90 FlashMLA sparse pads to 64 query heads; smaller local head counts waste
+# at least half of their MMA compute on padding.
+_H20_SINK_MAX_HEADS = 32
 _H20_SINK_DECODE_MAX_SPLITS = 16
 
 
@@ -671,33 +673,52 @@ def _h20_sink_route_enabled(
     # The route picks split-K and union by batch shape, so deterministic
     # inference keeps FlashMLA's batch-invariant path.
     return (
-        envs.SGLANG_DSA_H20_SINK_TRITON.get()
+        envs.SGLANG_ENABLE_DSA_H20_SINK_TRITON.get()
         and model_arch in _H20_SINK_MODEL_ARCHS
         and device_sm_major == 9
-        and device_name in _H20_SINK_DEVICE_NAMES
+        and bool(_H20_SINK_DEVICE_NAME_RE.match(device_name))
         and not deterministic
     )
 
 
 def _h20_sink_decode_kv_splits(
-    rows: int, width: int, num_sms: int, block_k: int
+    rows: int, num_heads: int, width: int, num_sms: int, block_k: int
 ) -> int:
-    """Split-K count for the H20 sink decode route. With at most 16 heads each
-    row is one head block, so a 6-row verify alone would occupy 6 of H20's 78
-    SMs. Short batches queue up to 5 workgroups per SM; at most 16 splits of
-    block_k-key tiles bound the reduce cost (H20-3e sweep)."""
+    # BLOCK_H=16 in triton_sparse_mla_decode_splitk; short verify batches leave
+    # most of H20's 78 SMs idle without split-K (thresholds from H20-3e sweep).
+    head_blocks = (num_heads + 15) // 16
+    base_ctas = rows * head_blocks
+    if base_ctas <= 0:
+        return 1
     max_splits = min(_H20_SINK_DECODE_MAX_SPLITS, max(1, width // block_k))
-    if rows <= 32:
+    if base_ctas <= 32:
         wg_per_sm = 5
-    elif width >= 1024 and rows <= num_sms:
+    elif width >= 1024 and base_ctas <= num_sms:
         wg_per_sm = 2
     else:
         wg_per_sm = 1
     target = wg_per_sm * num_sms
-    if rows >= target:
+    if base_ctas >= target:
         return 1
-    splits = min(target // rows, max_splits)
+    splits = min(target // base_ctas, max_splits)
     return 1 << (splits.bit_length() - 1)
+
+
+def _h20_sink_prefill_union(num_heads: int, width: int) -> int:
+    # Union dedup needs a power-of-two width (capped at 2048 for register
+    # pressure) and a power-of-two G * num_heads tile in [16, 64].
+    if width < 64 or width > 2048 or (width & (width - 1)):
+        return 0
+    if num_heads <= 0 or (num_heads & (num_heads - 1)):
+        return 0
+    # H=4 needs G=4 to fill the 16-row MMA tile; narrow windows (<=512) prefer
+    # G=4 for high neighbor overlap; wider tables keep G=2 to bound dedup cost.
+    preferred = 4 if (num_heads == 4 or width <= 512) else 2
+    for g in (preferred, 2):
+        rows = g * num_heads
+        if 16 <= rows <= 64:
+            return g
+    return 0
 
 
 def _small_heads_prefill_enabled(
@@ -1235,8 +1256,9 @@ class DeepseekSparseAttnBackend(
         else:
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
+        architectures = hf_config.architectures or []
         self._h20_sink_route = _is_cuda and _h20_sink_route_enabled(
-            model_arch=model_runner.model_config.hf_config.architectures[0],
+            model_arch=architectures[0] if architectures else "",
             device_name=torch.cuda.get_device_name(),
             device_sm_major=self.device_sm_major,
             deterministic=get_exec().deterministic.enable_deterministic_inference,
@@ -1246,9 +1268,9 @@ class DeepseekSparseAttnBackend(
                 torch.cuda.current_device()
             ).multi_processor_count
             logger.info(
-                "DSA: Hy4-flash attention-sink layers use the Triton sparse-MLA "
-                "kernels instead of 64-head-padded FlashMLA on this H20-3e; set "
-                "SGLANG_DSA_H20_SINK_TRITON=0 to disable."
+                "DSA: Hy4-flash small-head attention-sink layers use the Triton "
+                "sparse-MLA kernels instead of 64-head-padded FlashMLA on this "
+                "H20; set SGLANG_ENABLE_DSA_H20_SINK_TRITON=0 to disable."
             )
         self.flashmla_sparse_head_padding = self._flashmla_sparse_head_padding(
             device_sm_major=self.device_sm_major,
@@ -3880,10 +3902,6 @@ class DeepseekSparseAttnBackend(
     # beats the prefill kernel on H20-3e.
     _H20_SINK_DECODE_MAX_ROWS = 256
     _H20_SINK_DECODE_MAX_WORK = 512 * 1024
-    # Prefill union group per layer shape (H20-3e sweep): G=2 on DSA layers and
-    # G=4 (the 64-row tile) on sliding-window layers. DFly rows (width 2176) are
-    # not a power of two, which the union dedup needs.
-    _H20_SINK_UNION = {(8, 2048): 2, (16, 512): 4}
 
     def _use_h20_sink_route(
         self,
@@ -3893,19 +3911,24 @@ class DeepseekSparseAttnBackend(
         page_table_1: torch.Tensor,
         attn_sink: Optional[torch.Tensor],
     ) -> bool:
-        # FlashMLA's SM90 sparse kernel pads queries to 64 heads. With learnable
-        # sinks and TP=4 leaving Hy4-flash 8 or 16 local heads, 75-87.5% of its
-        # MMA work on compute-bound H20 is padding, and a 6-row speculative
-        # verify occupies only a few SMs because there is no split-K. The Triton
-        # kernels compute the real heads instead.
         return (
             self._h20_sink_route
             and attn_sink is not None
-            and (q_all.shape[1], page_table_1.shape[-1]) in _H20_SINK_SHAPES
+            and attn_sink.dtype == torch.float32
+            and attn_sink.shape == (q_all.shape[1],)
+            and 0 < q_all.shape[1] <= _H20_SINK_MAX_HEADS
+            and page_table_1.shape[-1] > 0
             and q_all.shape[2] == 576
+            and kv_cache.shape[-1] == 576
             and v_head_dim == 512
             and q_all.dtype == torch.bfloat16
             and kv_cache.dtype == torch.bfloat16
+            # Both Triton kernels assume flat contiguous [S, 576] / [S, 1, 576]
+            # rows; reject strided or multi-row paged KV pools to avoid copying.
+            and kv_cache.is_contiguous()
+            and (
+                kv_cache.dim() == 2 or (kv_cache.dim() == 3 and kv_cache.shape[1] == 1)
+            )
         )
 
     def _forward_h20_sink_small_heads(
@@ -3950,7 +3973,11 @@ class DeepseekSparseAttnBackend(
                 lengths=topk_length,
                 attn_sink=attn_sink,
                 kv_splits=_h20_sink_decode_kv_splits(
-                    num_tokens, width, self._h20_num_sms, _PREFERRED_BLOCK_K
+                    num_tokens,
+                    num_heads,
+                    width,
+                    self._h20_num_sms,
+                    _PREFERRED_BLOCK_K,
                 ),
                 # A hard scan bound, like FlashMLA's topk_length.
                 lengths_tail_invalid=False,
@@ -3964,7 +3991,7 @@ class DeepseekSparseAttnBackend(
             sm_scale=sm_scale,
             topk_length=topk_length,
             attn_sink=attn_sink,
-            union=self._H20_SINK_UNION.get((num_heads, width), 0),
+            union=_h20_sink_prefill_union(num_heads, width),
             max_union_rows=64,
             # Hy4-flash's window, IndexPool and DFly draft producers write -1
             # past each bound, so union skips a 3 GiB-per-8k-chunk mask pass.

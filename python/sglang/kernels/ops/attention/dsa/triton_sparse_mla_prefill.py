@@ -314,7 +314,8 @@ def _union_path(
     # Callers may opt in to the 64-row tile, which is tuned only on H20 (SM90).
     if G < 2 or rows < 16 or rows > max_union_rows or rows & (rows - 1):
         return False
-    if K & (K - 1):  # the dedup kernel tiles each token's list with tl.arange(0, K)
+    # The dedup kernel tiles each token's list with tl.arange(0, K).
+    if K == 0 or K & (K - 1):
         return False
     T_main = (T // G) * G
     if T_main == 0:
@@ -479,8 +480,10 @@ def sparse_mla_prefill(
             columns for each row. When omitted, all nonnegative indices are
             eligible.
         lengths_tail_invalid: True requires ``-1`` after each ``topk_length``
-            bound, so union skips masking the index table. False masks entries
-            past the bound before union dedup.
+            bound so union can ignore ``topk_length`` and skip masking the index
+            table (the per-token path still uses ``topk_length`` as its loop
+            bound). False masks entries past the bound before union dedup so
+            both paths enforce ``topk_length`` even with stale tails.
         out: optional preallocated ``[T, H, d_v]`` bf16 output.
         union: 0 (off), 2 or 4: share one gathered union index set across ``G``
             adjacent query tokens. Exact, not an approximation: an ownership

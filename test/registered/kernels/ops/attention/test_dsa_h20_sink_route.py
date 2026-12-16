@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Learnable attention sinks in the Triton split-K sparse-MLA decode, and the
-H20-3e Hy4-flash route that drives it and the sink prefill, against an fp32
+H20 Hy4-flash route that drives it and the sink prefill, against an fp32
 reference."""
 
 import unittest
@@ -112,11 +112,38 @@ class TestTritonSparseMLADecodeSink(CustomTestCase):
                 )
                 torch.testing.assert_close(out, torch.zeros_like(out), rtol=0, atol=0)
 
+    def test_empty_rows_stay_zero_with_sink(self):
+        # Both fused (kv_splits=1) and split-K reduce must return exact zeros
+        # without NaNs for lengths=0 (0 tiles) and all -1 slots (nonzero tiles).
+        h, topk, bs = 8, 1024, 4
+        q, kv, idx, sink = _inputs(bs, topk * 2, h, topk, seed=42, valid_frac=0.5)
+        lengths = (idx >= 0).sum(dim=-1).to(torch.int32)
+        lengths[0] = 0
+        idx[1] = -1
+        visible = idx.clone()
+        visible[0] = -1
+        ref = _reference(q, kv, visible, sink)
+        for kv_splits in (1, 4):
+            with self.subTest(kv_splits=kv_splits):
+                out = _decode(
+                    q,
+                    kv,
+                    idx,
+                    sink,
+                    kv_splits=kv_splits,
+                    lengths=lengths,
+                    lengths_tail_invalid=False,
+                )
+                self.assertTrue(torch.isfinite(out).all())
+                self.assertEqual(out[0].abs().max().item(), 0.0)
+                self.assertEqual(out[1].abs().max().item(), 0.0)
+                _assert_matches(self, out[2:], ref[2:], f"empty-mix splits={kv_splits}")
+
 
 @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestH20SinkRoute(CustomTestCase):
-    """`_forward_h20_sink_small_heads` on each Hy4-flash TP=4 layer shape: decode
-    and verify batches take split-K, larger batches the union prefill."""
+    """`_forward_h20_sink_small_heads` across Hy4-flash TP shapes: decode and
+    verify batches take split-K, larger batches take the union prefill."""
 
     def _backend(self):
         from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
@@ -133,11 +160,14 @@ class TestH20SinkRoute(CustomTestCase):
     def test_matches_reference(self):
         backend = self._backend()
         for h, width, T in (
-            (8, 2048, 6),  # DSA verify
-            (8, 2176, 6),  # DFly draft
-            (16, 512, 48),  # sliding-window verify
-            (8, 2048, 1027),  # DSA prefill, union 2 with a tail row
-            (16, 512, 2050),  # sliding-window prefill, union 4 (64 rows)
+            (4, 2048, 6),  # TP=8 DSA verify
+            (8, 2048, 6),  # TP=4 DSA verify
+            (8, 2176, 6),  # TP=4 DFly draft
+            (16, 512, 48),  # TP=4 sliding-window verify
+            (32, 512, 6),  # TP=2 sliding-window verify (2 head blocks)
+            (4, 2048, 1025),  # TP=8 DSA prefill, union 4 with a tail row
+            (8, 2048, 1027),  # TP=4 DSA prefill, union 2 with a tail row
+            (16, 512, 2050),  # TP=4 sliding-window prefill, union 4 (64 rows)
         ):
             with self.subTest(h=h, width=width, T=T):
                 q, kv, idx, sink = _inputs(
