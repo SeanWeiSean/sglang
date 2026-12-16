@@ -258,6 +258,27 @@ class TestDSATritonSparseMLAPrefill(CustomTestCase):
                 _assert_matches(self, out, ref, f"sink h={h} union={group}")
                 self.assertEqual(out[0].abs().max().item(), 0.0)
 
+    def test_sink_union_respects_topk_length(self):
+        # Two grouped rows and one tail row, all with live-looking indices
+        # beyond their individual bounds.
+        T, h, topk = 3, 8, 2048
+        q, kv, g = _qkv(T, topk * 2, h, seed=79)
+        idx = _overlapping_indices(T, topk, kv.shape[0], g)
+        lengths = torch.tensor([0, 257, 513], dtype=torch.int32, device=q.device)
+        columns = torch.arange(topk, dtype=torch.int32, device=q.device)
+        visible = idx.masked_fill(columns >= lengths[:, None], -1)
+        sink = _sink(h, seed=79)
+        fit_key = ("union", h, 2, q.device.index)
+        _FIT_TILE.pop(fit_key, None)
+
+        out = sparse_mla_prefill(
+            q, kv, idx, SM_SCALE, topk_length=lengths, union=2, attn_sink=sink
+        )
+
+        self.assertIn(fit_key, _FIT_TILE, "test must exercise the union kernel")
+        self.assertEqual(out[0].abs().max().item(), 0.0)
+        _assert_matches(self, out, _reference(q, kv, visible, attn_sink=sink), "union")
+
 
 @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestDSATritonPrefillBackendAdapter(CustomTestCase):

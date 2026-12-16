@@ -93,7 +93,7 @@ def _sparse_mla_prefill_kernel(
     acc = tl.zeros([BLOCK_H, D_V], tl.float32)
 
     n = tl.arange(0, BLOCK_N)
-    k_len = tl.load(len_ptr + t)
+    k_len = tl.minimum(tl.maximum(tl.load(len_ptr + t), 0), topk)
     for k0 in tl.range(0, k_len, BLOCK_N):
         idx = tl.load(idx_ptr + t64 * topk + k0 + n, mask=(k0 + n) < k_len, other=-1)
         valid = idx >= 0
@@ -301,6 +301,7 @@ def _union_path(
     out,
     G,
     union_config,
+    topk_length,
     attn_sink=None,
     max_union_rows=32,
 ):
@@ -318,7 +319,12 @@ def _union_path(
     if T_main == 0:
         return False
     NG = T_main // G
-    uidx, ubits, ulen = _union_dedup(idx_main=indices[:T_main], G=G)
+    idx_main = indices[:T_main]
+    if topk_length is not None:
+        # Sorting removes the original column order, so mask before dedup.
+        columns = torch.arange(K, device=indices.device, dtype=torch.int32)
+        idx_main = idx_main.masked_fill(columns >= topk_length[:T_main, None], -1)
+    uidx, ubits, ulen = _union_dedup(idx_main=idx_main, G=G)
     U_STRIDE = G * K
     if union_config is not None:
         bn, warps, stages = union_config
@@ -368,6 +374,7 @@ def _union_path(
             indices[T_main:],
             sm_scale,
             d_v,
+            topk_length=None if topk_length is None else topk_length[T_main:],
             out=out[T_main:],
             union=0,
             attn_sink=attn_sink,
@@ -466,8 +473,9 @@ def sparse_mla_prefill(
             row of ``kv``: the kernels make no upper-bound check.
         sm_scale: softmax scale.
         d_v: value head dim (512 for DSA).
-        topk_length: optional ``[T]`` int32 per-row valid count. Computed from
-            ``indices`` when omitted; pass it to skip that reduction.
+        topk_length: optional ``[T]`` int32 exclusive upper bound on the index
+            columns for each row, including when union is enabled. When omitted,
+            all nonnegative indices are eligible.
         out: optional preallocated ``[T, H, d_v]`` bf16 output.
         union: 0 (off), 2 or 4: share one gathered union index set across ``G``
             adjacent query tokens. Exact, not an approximation: an ownership
@@ -489,6 +497,8 @@ def sparse_mla_prefill(
     T, h, d_qk = q.shape
     topk = indices.shape[-1]
     q, kv, indices = q.contiguous(), kv.contiguous(), indices.contiguous()
+    if topk_length is not None:
+        topk_length = topk_length.contiguous()
     if attn_sink is not None:
         if attn_sink.shape != (h,) or attn_sink.dtype != torch.float32:
             raise ValueError("attn_sink must be an [H] fp32 tensor.")
@@ -515,6 +525,7 @@ def sparse_mla_prefill(
         out=out,
         G=union,
         union_config=union_config,
+        topk_length=topk_length,
         attn_sink=attn_sink,
         max_union_rows=max_union_rows,
     ):

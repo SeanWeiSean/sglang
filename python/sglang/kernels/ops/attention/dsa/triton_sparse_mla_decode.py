@@ -129,10 +129,9 @@ def triton_sparse_mla_decode_splitk(
     kv:      [num_pages, 1, DIM] fp8/bf16
     indices: [bs, 1, topk] int32
     workspace: backend-owned grow-only split-K buffers for graph-safe reuse
-    lengths: optional [>= bs] int32 in [0, topk]; only the first lengths[i]
-             indices of row i are scanned, and the rest of the row must be -1.
-             Under DCP these are the owned counts and the -1 tail written by
-             transform_index_page_table_dcp (transform_index.py) or dcp_local_topk.
+    lengths: optional [>= bs] int32 bounds in [0, topk]. Under DCP these are
+             the owned counts written by transform_index_page_table_dcp or
+             dcp_local_topk.
     expected_topk: typical lengths value, which sizes the split count instead of topk
     natural_lse: return the LSE in natural log, -inf for a row with no key
     kv_format: "auto" (BF16/FP8) or "mxfp4" (BF16 Q + uint8 [pages,1,400] packed
@@ -140,8 +139,8 @@ def triton_sparse_mla_decode_splitk(
     attn_sink: optional [H] fp32 per-head sink logits (natural-log units, like
                the scaled scores) added to the softmax denominator; the
                returned LSE excludes them
-    lengths_tail_invalid: False when entries past lengths[i] may be stale slots;
-               lengths is then only a scan bound, as FlashMLA's topk_length
+    lengths_tail_invalid: True requires -1 after each bound. False masks
+                          entries past lengths[i] in both decode paths.
     returns: [1, bs, H, d_v] bf16, plus a [bs, H] fp32 base-2 LSE if return_lse
     """
     if attn_sink is not None:
@@ -337,6 +336,7 @@ def triton_sparse_mla_decode_splitk(
             ),
             topk_length_ptr=topk_length,
             USE_TOPK_LENGTH=lengths is not None,
+            TOPK_TAIL_INVALID=lengths_tail_invalid,
             KV_SCALED=kv_scaled,
             num_warps=split_num_warps,
             num_stages=2,

@@ -91,14 +91,14 @@ class TestTritonSparseMLADecodeSink(CustomTestCase):
                 )
 
     def test_stale_tail_past_lengths_is_ignored(self):
-        # With lengths_tail_invalid=False, lengths is a hard bound like
-        # FlashMLA's topk_length: valid-looking slots past it are not scanned,
-        # including inside the last 64-key tile.
+        # Only the stale slots contribute nonzero values.
         h, topk, bs, keep = 8, 1024, 6, 515
-        q, kv, idx, sink = _inputs(bs, topk * 2, h, topk, seed=17)
+        q = torch.zeros(bs, h, D_QK, dtype=torch.bfloat16, device="cuda")
+        kv = torch.zeros(topk, D_QK, dtype=q.dtype, device=q.device)
+        kv[keep:, :D_V] = 1
+        idx = torch.arange(topk, dtype=torch.int32, device=q.device).repeat(bs, 1)
         lengths = torch.full((bs,), keep, dtype=torch.int32, device="cuda")
-        visible = idx.clone()
-        visible[:, keep:] = -1
+        sink = torch.zeros(h, dtype=torch.float32, device=q.device)
         for kv_splits in (1, 4):
             with self.subTest(kv_splits=kv_splits):
                 out = _decode(
@@ -110,12 +110,7 @@ class TestTritonSparseMLADecodeSink(CustomTestCase):
                     lengths=lengths,
                     lengths_tail_invalid=False,
                 )
-                _assert_matches(
-                    self,
-                    out,
-                    _reference(q, kv, visible, sink),
-                    f"stale tail splits={kv_splits}",
-                )
+                torch.testing.assert_close(out, torch.zeros_like(out), rtol=0, atol=0)
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")

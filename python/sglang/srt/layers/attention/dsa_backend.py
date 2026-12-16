@@ -3956,9 +3956,6 @@ class DeepseekSparseAttnBackend(
                 lengths_tail_invalid=False,
             )
 
-        # Union ignores topk_length, which is exact here: Hy4-flash's index
-        # producers (`indexpool_expand`, `window_indices`) write -1 past each
-        # row's valid count.
         return self._forward_triton_sparse_mla(
             q_all=q_all,
             kv_cache=kv_cache,
