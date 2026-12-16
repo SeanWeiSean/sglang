@@ -3966,6 +3966,9 @@ class DeepseekSparseAttnBackend(
             attn_sink=attn_sink,
             union=self._H20_SINK_UNION.get((num_heads, width), 0),
             max_union_rows=64,
+            # Hy4-flash's window, IndexPool and DFly draft producers write -1
+            # past each bound, so union skips a 3 GiB-per-8k-chunk mask pass.
+            lengths_tail_invalid=True,
         )
 
     def q8kv8_born_fp8_q_eligible(
@@ -4346,6 +4349,7 @@ class DeepseekSparseAttnBackend(
         attn_sink: Optional[torch.Tensor] = None,
         union: Optional[int] = None,
         max_union_rows: int = 32,
+        lengths_tail_invalid: bool = True,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla_prefill import (
             sparse_mla_prefill,
@@ -4375,6 +4379,7 @@ class DeepseekSparseAttnBackend(
             union=union,
             attn_sink=attn_sink,
             max_union_rows=max_union_rows,
+            lengths_tail_invalid=lengths_tail_invalid,
         )
 
     def _forward_flashinfer_sparse_mla(

@@ -304,6 +304,7 @@ def _union_path(
     topk_length,
     attn_sink=None,
     max_union_rows=32,
+    lengths_tail_invalid=True,
 ):
     T, h, d_qk = q.shape
     K = indices.shape[-1]
@@ -320,7 +321,7 @@ def _union_path(
         return False
     NG = T_main // G
     idx_main = indices[:T_main]
-    if topk_length is not None:
+    if topk_length is not None and not lengths_tail_invalid:
         # Sorting removes the original column order, so mask before dedup.
         columns = torch.arange(K, device=indices.device, dtype=torch.int32)
         idx_main = idx_main.masked_fill(columns >= topk_length[:T_main, None], -1)
@@ -461,6 +462,7 @@ def sparse_mla_prefill(
     int64_indexing=None,
     attn_sink=None,
     max_union_rows=32,
+    lengths_tail_invalid=True,
 ):
     """Fused sparse-MLA prefill. Returns ``out`` ``[T, H, d_v]`` bf16.
 
@@ -474,8 +476,11 @@ def sparse_mla_prefill(
         sm_scale: softmax scale.
         d_v: value head dim (512 for DSA).
         topk_length: optional ``[T]`` int32 exclusive upper bound on the index
-            columns for each row, including when union is enabled. When omitted,
-            all nonnegative indices are eligible.
+            columns for each row. When omitted, all nonnegative indices are
+            eligible.
+        lengths_tail_invalid: True requires ``-1`` after each ``topk_length``
+            bound, so union skips masking the index table. False masks entries
+            past the bound before union dedup.
         out: optional preallocated ``[T, H, d_v]`` bf16 output.
         union: 0 (off), 2 or 4: share one gathered union index set across ``G``
             adjacent query tokens. Exact, not an approximation: an ownership
@@ -528,6 +533,7 @@ def sparse_mla_prefill(
         topk_length=topk_length,
         attn_sink=attn_sink,
         max_union_rows=max_union_rows,
+        lengths_tail_invalid=lengths_tail_invalid,
     ):
         return out
 

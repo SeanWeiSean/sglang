@@ -272,7 +272,14 @@ class TestDSATritonSparseMLAPrefill(CustomTestCase):
         _FIT_TILE.pop(fit_key, None)
 
         out = sparse_mla_prefill(
-            q, kv, idx, SM_SCALE, topk_length=lengths, union=2, attn_sink=sink
+            q,
+            kv,
+            idx,
+            SM_SCALE,
+            topk_length=lengths,
+            union=2,
+            attn_sink=sink,
+            lengths_tail_invalid=False,
         )
 
         self.assertIn(fit_key, _FIT_TILE, "test must exercise the union kernel")
