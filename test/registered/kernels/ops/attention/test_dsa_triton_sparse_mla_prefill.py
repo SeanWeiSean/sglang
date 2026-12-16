@@ -301,13 +301,14 @@ class TestDSATritonPrefillBackendAdapter(CustomTestCase):
     reference and the `[num_tokens, num_heads, v_head_dim]` output contract
     that `_forward_flashmla_sparse` returns to the same caller."""
 
-    def _backend(self, *, union=0):
+    def _backend(self, *, union=0, auto_union=False):
         from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 
         backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
         backend.dsa_shards_index_k = False
         backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
         backend.dsa_triton_union = union
+        backend._triton_prefill_auto_union = auto_union
         return backend
 
     def test_forward_matches_reference_and_output_contract(self):
@@ -333,6 +334,26 @@ class TestDSATritonPrefillBackendAdapter(CustomTestCase):
                 )
                 self.assertEqual(out.dtype, torch.bfloat16)
                 _assert_matches(self, out, ref, f"backend union={union}")
+
+    def test_forward_with_sink_and_h20_auto_union(self):
+        backend = self._backend(union=0, auto_union=True)
+        for h, topk, T in ((4, 2048, 257), (8, 2048, 257), (16, 512, 257)):
+            with self.subTest(h=h, topk=topk, T=T):
+                q, kv, g = _qkv(T, topk * 2, h, seed=300 + h)
+                idx = _overlapping_indices(T, topk, topk * 2, g)
+                sink = _sink(h, seed=300 + h)
+                out = backend._forward_triton_sparse_mla(
+                    q_all=q,
+                    kv_cache=kv,
+                    page_table_1=idx,
+                    sm_scale=SM_SCALE,
+                    v_head_dim=D_V,
+                    attn_sink=sink,
+                )
+                self.assertEqual(tuple(out.shape), (T, h, D_V))
+                _assert_matches(
+                    self, out, _reference(q, kv, idx, attn_sink=sink), f"sink h={h}"
+                )
 
 
 if __name__ == "__main__":

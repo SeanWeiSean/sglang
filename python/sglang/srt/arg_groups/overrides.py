@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from sglang.srt.arg_groups import model_override_base
@@ -771,21 +772,13 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     )
 
     if getattr(hf_config, "learnable_sink", False):
-        backend = "flashmla_sparse"
-        declared = _pin_dsa_backends(
+        return _resolve_learnable_sink_dsa_backends(
             view,
-            backend,
-            lambda option, value: (
-                f"{model_arch} uses learnable attention sinks and requires "
-                f"{option} {backend!r}; got {value!r}"
-            ),
+            hf_config,
+            model_arch=model_arch,
+            major=major,
+            kv_cache_dtype=kv_cache_dtype,
         )
-        logger.warning(
-            "Set DSA backends for learnable attention sinks: "
-            f"prefill={declared.get('dsa_prefill_backend', view.dsa_prefill_backend)}, "
-            f"decode={declared.get('dsa_decode_backend', view.dsa_decode_backend)}."
-        )
-        return declared
 
     if is_glm_sm12_fp8:
         backend = "flashinfer_sparse_mla"
@@ -870,6 +863,91 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     logger.warning(
         f"Set DSA backends for {kv_cache_dtype} KV Cache: "
         f"prefill={prefill}, decode={decode}."
+    )
+    return declared
+
+
+# H20-family Hopper parts (78 SMs, compute-starved). Match the SKU boundary so
+# "NVIDIA H20" and "NVIDIA H20-3e" match while "NVIDIA H200" does not.
+_H20_DEVICE_NAME_RE = re.compile(r"NVIDIA H20($|[-\s])")
+_H20_TRITON_SINK_DEFAULT_ARCHS = frozenset({"HYV4FlashForConditionalGeneration"})
+_H20_TRITON_SINK_MAX_HEADS = 32
+
+
+def _is_h20_sm90_device(major: int) -> bool:
+    if major != 9 or get_platform().is_hip:
+        return False
+    import torch
+
+    try:
+        name = torch.cuda.get_device_name()
+    except Exception:
+        return False
+    return bool(_H20_DEVICE_NAME_RE.match(name))
+
+
+def _max_local_attention_heads(view: Any, hf_config: Any) -> int:
+    model_cfg = model_config_of(view)
+    num_heads = getattr(model_cfg, "num_attention_heads", None)
+    if num_heads is None:
+        num_heads = getattr(hf_config, "num_attention_heads", 0) or 0
+    swa_heads = getattr(hf_config, "swa_num_attention_heads", None) or 0
+    max_heads = max(int(num_heads), int(swa_heads))
+    tp_size = getattr(view, "tp_size", 1) or 1
+    attn_dp_size = getattr(view, "attn_dp_size", 1) or 1
+    attn_tp_size = max(1, tp_size // attn_dp_size)
+    return max_heads // attn_tp_size
+
+
+def _resolve_learnable_sink_dsa_backends(
+    view: Any,
+    hf_config: Any,
+    *,
+    model_arch: str,
+    major: int,
+    kv_cache_dtype: str,
+) -> Dict[str, Any]:
+    is_hip = get_platform().is_hip
+    allowed_prefill = (
+        ("flashmla_sparse",) if is_hip else ("flashmla_sparse", "triton_sparse_mla")
+    )
+    allowed_decode = ("flashmla_sparse",) if is_hip else ("flashmla_sparse", "triton")
+
+    # On SM90 H20-family GPUs, FlashMLA sparse pads small local head counts to
+    # 64 and lacks split-K; default Hy4-Flash small-head configs to Triton.
+    use_h20_triton_default = (
+        model_arch in _H20_TRITON_SINK_DEFAULT_ARCHS
+        and kv_cache_dtype == "bfloat16"
+        and not getattr(view, "enable_deterministic_inference", False)
+        and 0
+        < _max_local_attention_heads(view, hf_config)
+        <= _H20_TRITON_SINK_MAX_HEADS
+        and _is_h20_sm90_device(major)
+    )
+    default_prefill = (
+        "triton_sparse_mla" if use_h20_triton_default else "flashmla_sparse"
+    )
+    default_decode = "triton" if use_h20_triton_default else "flashmla_sparse"
+
+    declared: Dict[str, Any] = {}
+    for field, allowed, default in (
+        ("dsa_prefill_backend", allowed_prefill, default_prefill),
+        ("dsa_decode_backend", allowed_decode, default_decode),
+    ):
+        value = getattr(view, field)
+        if value is None:
+            declared[field] = default
+        elif value not in allowed:
+            option = "--" + field.replace("_", "-")
+            choices = " or ".join(repr(b) for b in allowed)
+            raise ValueError(
+                f"{model_arch} uses learnable attention sinks and requires "
+                f"{option} {choices}; got {value!r}"
+            )
+    logger.warning(
+        "Set DSA backends for learnable attention sinks: "
+        f"prefill={declared.get('dsa_prefill_backend', view.dsa_prefill_backend)}, "
+        f"decode={declared.get('dsa_decode_backend', view.dsa_decode_backend)}."
     )
     return declared
 

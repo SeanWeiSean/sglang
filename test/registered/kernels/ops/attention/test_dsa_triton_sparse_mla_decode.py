@@ -190,5 +190,84 @@ class TestTritonSparseMLADecodeSink(CustomTestCase):
                 )
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
+class TestDSATritonDecodeBackendAdapter(CustomTestCase):
+    """`DeepseekSparseAttnBackend._forward_triton_decode` on CUDA with learnable
+    sinks across small-head decode and verify shapes (including T=0 and
+    deterministic single-split mode)."""
+
+    def _backend(self, *, h20: bool = True, deterministic: bool = False):
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+        backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
+        backend._triton_sparse_mla_workspaces = {}
+        backend.num_splits = 1 if deterministic else 0
+        backend._is_h20_sm90 = h20
+        backend._h20_num_sms = torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).multi_processor_count
+        return backend
+
+    def test_forward_matches_reference(self):
+        backend = self._backend(h20=True)
+        for h, width, bs in (
+            (4, 2048, 6),
+            (8, 2048, 1),
+            (8, 2048, 6),
+            (8, 2176, 6),
+            (16, 512, 48),
+            (8, 2048, 384),
+            (32, 512, 6),
+        ):
+            with self.subTest(h=h, width=width, bs=bs):
+                q, kv, idx, sink = _inputs(
+                    bs, width * 2, h, width, seed=bs + h, valid_frac=0.8
+                )
+                lengths = (idx >= 0).sum(dim=-1).to(torch.int32)
+                out = backend._forward_triton_decode(
+                    q_nope=q[..., :D_V],
+                    q_rope=q[..., D_V:],
+                    kv_cache=kv,
+                    v_head_dim=D_V,
+                    page_table_1=idx,
+                    sm_scale=SM_SCALE,
+                    lengths=lengths,
+                    attn_sink=sink,
+                )
+                self.assertEqual(tuple(out.shape), (bs, h, D_V))
+                self.assertEqual(out.dtype, torch.bfloat16)
+                ref_out, _ = _reference(q, kv, idx, sink)
+                _assert_matches(self, out, ref_out, f"adapter h={h} bs={bs}")
+
+    def test_zero_tokens_and_deterministic_single_split(self):
+        backend = self._backend(h20=True, deterministic=True)
+        q, kv, idx, sink = _inputs(6, 2048, 8, 1024, seed=99, valid_frac=0.8)
+        lengths = (idx >= 0).sum(dim=-1).to(torch.int32)
+        out = backend._forward_triton_decode(
+            q_nope=q[..., :D_V],
+            q_rope=q[..., D_V:],
+            kv_cache=kv.unsqueeze(1),
+            v_head_dim=D_V,
+            page_table_1=idx,
+            sm_scale=SM_SCALE,
+            lengths=lengths,
+            attn_sink=sink,
+        )
+        ref_out, _ = _reference(q, kv, idx, sink)
+        _assert_matches(self, out, ref_out, "deterministic single split")
+
+        empty = backend._forward_triton_decode(
+            q_nope=q[:0, :, :D_V],
+            q_rope=q[:0, :, D_V:],
+            kv_cache=kv.unsqueeze(1),
+            v_head_dim=D_V,
+            page_table_1=idx[:0],
+            sm_scale=SM_SCALE,
+            lengths=lengths[:0],
+            attn_sink=sink,
+        )
+        self.assertEqual(tuple(empty.shape), (0, 8, D_V))
+
+
 if __name__ == "__main__":
     unittest.main()

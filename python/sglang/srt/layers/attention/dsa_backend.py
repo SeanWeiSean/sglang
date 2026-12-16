@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -655,6 +656,83 @@ def _resolve_dsa_triton_union(*, union: int, deterministic: bool) -> int:
     return union
 
 
+# H20-family Hopper parts (78 SMs, compute-starved). Match the SKU boundary so
+# "NVIDIA H20" and "NVIDIA H20-3e" match while "NVIDIA H200" does not.
+_H20_DEVICE_NAME_RE = re.compile(r"NVIDIA H20($|[-\s])")
+_H20_DECODE_MAX_SPLITS = 16
+_H20_DECODE_SMALL_BATCH_MAX_SPLITS = 32
+
+
+def _validate_triton_decode_backend(
+    *,
+    kv_cache_dtype: torch.dtype,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    index_kpool: int,
+) -> None:
+    if kv_cache_dtype != torch.bfloat16:
+        raise ValueError(
+            "CUDA --dsa-decode-backend triton requires a bfloat16 KV cache; "
+            f"got kv_cache_dtype={kv_cache_dtype}."
+        )
+    if kv_lora_rank % 128 != 0:
+        raise ValueError(
+            "CUDA --dsa-decode-backend triton requires kv_lora_rank divisible "
+            f"by 128; got kv_lora_rank={kv_lora_rank}."
+        )
+    if qk_rope_head_dim <= 0 or (qk_rope_head_dim & (qk_rope_head_dim - 1)):
+        raise ValueError(
+            "CUDA --dsa-decode-backend triton requires a positive power-of-two "
+            f"qk_rope_head_dim; got qk_rope_head_dim={qk_rope_head_dim}."
+        )
+    if index_kpool > 1:
+        raise ValueError(
+            "CUDA --dsa-decode-backend triton does not support index_kpool > 1; "
+            f"got {index_kpool}."
+        )
+
+
+def _h20_decode_kv_splits(
+    rows: int, num_heads: int, width: int, num_sms: int, block_k: int
+) -> int:
+    # BLOCK_H=16 in triton_sparse_mla_decode_splitk; short decode/verify
+    # batches leave most of H20's 78 SMs idle without split-K (H20 sweep).
+    head_blocks = (num_heads + 15) // 16
+    base_ctas = rows * head_blocks
+    if base_ctas <= 0:
+        return 1
+    cap = (
+        _H20_DECODE_SMALL_BATCH_MAX_SPLITS if base_ctas <= 4 else _H20_DECODE_MAX_SPLITS
+    )
+    max_splits = min(cap, max(1, width // block_k))
+    if base_ctas <= 32:
+        wg_per_sm = 5
+    elif width >= 1024 and base_ctas <= num_sms:
+        wg_per_sm = 2
+    else:
+        wg_per_sm = 1
+    target = wg_per_sm * num_sms
+    if base_ctas >= target:
+        return 1
+    splits = min(target // base_ctas, max_splits)
+    return 1 << (splits.bit_length() - 1)
+
+
+def _h20_prefill_union(num_heads: int, width: int, num_tokens: int) -> int:
+    # SM90 Triton tl.dot uses at least a 16-row Q tile; packing G = 16 // H
+    # adjacent tokens removes MMA padding when H < 16 (4 -> G=4, 8 -> G=2).
+    # At H >= 16 the base path already fills the tile and skips sort+dedup.
+    if (
+        num_tokens < 64
+        or num_heads not in (4, 8)
+        or width < 64
+        or width > 2048
+        or (width & (width - 1))
+    ):
+        return 0
+    return 16 // num_heads
+
+
 def _small_heads_prefill_enabled(
     device_sm_major,
     kv_cache_dtype,
@@ -840,6 +918,10 @@ class DeepseekSparseAttnBackend(
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     draft_decode_len: int = 0
+    num_splits: int = 0
+    _is_h20_sm90: bool = False
+    _h20_num_sms: int = 0
+    _triton_prefill_auto_union: bool = False
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -1190,6 +1272,20 @@ class DeepseekSparseAttnBackend(
         else:
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
+        self._is_h20_sm90 = (
+            _is_cuda
+            and self.device_sm_major == 9
+            and bool(_H20_DEVICE_NAME_RE.match(torch.cuda.get_device_name()))
+        )
+        if self._is_h20_sm90:
+            self._h20_num_sms = torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+        self._triton_prefill_auto_union = (
+            self._is_h20_sm90
+            and self.dsa_triton_union == 0
+            and not get_exec().deterministic.enable_deterministic_inference
+        )
         self.flashmla_sparse_head_padding = self._flashmla_sparse_head_padding(
             device_sm_major=self.device_sm_major,
             head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
@@ -1229,10 +1325,21 @@ class DeepseekSparseAttnBackend(
         )
 
         if self.dsa_prefill_impl == "triton_sparse_mla":
+            swa_heads = getattr(hf_config, "swa_num_attention_heads", None) or 0
+            max_num_q_heads = max(
+                self.num_q_heads, swa_heads // get_parallel().attn_tp_size
+            )
             _validate_triton_sparse_mla_backend(
                 device_sm_major=self.device_sm_major,
-                num_q_heads=self.num_q_heads,
+                num_q_heads=max_num_q_heads,
                 union=self.dsa_triton_union,
+                index_kpool=self.dsa_index_kpool,
+            )
+        if _is_cuda and self.dsa_decode_impl == "triton":
+            _validate_triton_decode_backend(
+                kv_cache_dtype=self.kv_cache_dtype,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
                 index_kpool=self.dsa_index_kpool,
             )
 
@@ -2968,27 +3075,25 @@ class DeepseekSparseAttnBackend(
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
 
-        dsa_impl = (
-            self.dsa_decode_impl
-            if (
-                forward_batch.forward_mode.is_target_verify()
-                or forward_batch.forward_mode.is_draft_extend_v2()
-            )
-            else self.dsa_prefill_impl
+        is_decode_phase = (
+            forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
         )
-        if attn_sink is not None and dsa_impl != "flashmla_sparse":
-            raise RuntimeError(
-                f"Learnable attention sinks require flashmla_sparse, got {dsa_impl}"
+        dsa_impl = self.dsa_decode_impl if is_decode_phase else self.dsa_prefill_impl
+        phase = "decode" if is_decode_phase else "prefill"
+        if attn_sink is not None:
+            allowed_sink_impls = (
+                ("flashmla_sparse", "triton")
+                if is_decode_phase and _is_cuda
+                else ("flashmla_sparse",)
+                if is_decode_phase
+                else ("flashmla_sparse", "triton_sparse_mla")
             )
-
-        phase = (
-            "decode"
-            if (
-                forward_batch.forward_mode.is_target_verify()
-                or forward_batch.forward_mode.is_draft_extend_v2()
-            )
-            else "prefill"
-        )
+            if dsa_impl not in allowed_sink_impls:
+                choices = " or ".join(allowed_sink_impls)
+                raise RuntimeError(
+                    f"Learnable attention sinks require {choices}, got {dsa_impl}"
+                )
         dsa_impl = self._resolve_kpool_tail_backend(topk_indices, dsa_impl)
         self._check_kpool_tail_backend(topk_indices, dsa_impl, phase)
 
@@ -3180,6 +3285,17 @@ class DeepseekSparseAttnBackend(
                 return dsa_backend_hip.forward_triton_dcp_partial(
                     self, q_nope, q_rope, kv_cache, page_table_1, layer
                 )
+            if _is_cuda:
+                return self._forward_triton_decode(
+                    q_nope=q_nope,
+                    q_rope=q_rope,
+                    kv_cache=kv_cache,
+                    v_head_dim=layer.v_head_dim,
+                    page_table_1=page_table_1,
+                    sm_scale=layer.scaling,
+                    lengths=metadata.dsa_cache_seqlens_int32,
+                    attn_sink=attn_sink,
+                )
             from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
                 triton_sparse_mla_fwd,
             )
@@ -3293,6 +3409,7 @@ class DeepseekSparseAttnBackend(
                     sm_scale=layer.scaling,
                     v_head_dim=layer.v_head_dim,
                     topk_length=metadata.dsa_cache_seqlens_int32,
+                    attn_sink=attn_sink,
                 )
             return self._forward_flashmla_sparse(
                 q_all=q_all,
@@ -3425,10 +3542,15 @@ class DeepseekSparseAttnBackend(
         dsa_impl = self._resolve_kpool_tail_backend(topk_indices, self.dsa_decode_impl)
         self._check_kpool_tail_backend(topk_indices, dsa_impl, "decode")
 
-        if attn_sink is not None and dsa_impl != "flashmla_sparse":
-            raise RuntimeError(
-                f"Learnable attention sinks require flashmla_sparse, got {dsa_impl}"
+        if attn_sink is not None:
+            allowed_sink_impls = (
+                ("flashmla_sparse", "triton") if _is_cuda else ("flashmla_sparse",)
             )
+            if dsa_impl not in allowed_sink_impls:
+                choices = " or ".join(allowed_sink_impls)
+                raise RuntimeError(
+                    f"Learnable attention sinks require {choices}, got {dsa_impl}"
+                )
 
         if uses_raw_fp8_dsa_kv_layout(dsa_impl):
             return self._forward_trtllm(
@@ -3577,6 +3699,8 @@ class DeepseekSparseAttnBackend(
                 v_head_dim=layer.v_head_dim,
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
+                lengths=metadata.dsa_cache_seqlens_int32 if _is_cuda else None,
+                attn_sink=attn_sink,
             )
         elif dsa_impl == "fa3":
             return self._forward_fa3(
@@ -4174,21 +4298,32 @@ class DeepseekSparseAttnBackend(
         page_table_1: torch.Tensor,
         sm_scale: float,
         topk_length: Optional[torch.Tensor] = None,
+        attn_sink: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla_prefill import (
             sparse_mla_prefill,
         )
 
+        num_tokens, num_heads, _ = q_all.shape
+        if num_tokens == 0:
+            return q_all.new_empty((0, num_heads, v_head_dim))
+
         # Only the stream's own capture state gates union: the breakable prefill
         # graph runs attention eagerly between its segments while
         # get_is_capture_mode() stays set for the whole replay. Under real capture
         # the per-token path runs instead (same result); union is untested there.
-        capturing = torch.cuda.is_current_stream_capturing()
-        union = 0 if capturing else self.dsa_triton_union
+        if torch.cuda.is_current_stream_capturing():
+            union = 0
+        elif self.dsa_triton_union:
+            union = self.dsa_triton_union
+        elif self._triton_prefill_auto_union:
+            union = _h20_prefill_union(num_heads, page_table_1.shape[-1], num_tokens)
+        else:
+            union = 0
 
         # Same contract as `_forward_flashmla_sparse`: metadata rows are expected
         # to match q rows; fall back to full-width compute if they ever diverge.
-        if topk_length is not None and topk_length.shape[0] != q_all.shape[0]:
+        if topk_length is not None and topk_length.shape[0] != num_tokens:
             topk_length = None
 
         return sparse_mla_prefill(
@@ -4199,6 +4334,7 @@ class DeepseekSparseAttnBackend(
             v_head_dim,
             topk_length=topk_length,
             union=union,
+            attn_sink=attn_sink,
         )
 
     def _forward_flashinfer_sparse_mla(
@@ -4544,21 +4680,49 @@ class DeepseekSparseAttnBackend(
         v_head_dim: int,
         page_table_1: torch.Tensor,
         sm_scale: float,
+        *,
+        lengths: Optional[torch.Tensor] = None,
+        attn_sink: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
+            _PREFERRED_BLOCK_K,
+        )
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
             triton_sparse_mla_decode_splitk,
         )
+
+        num_tokens, num_heads, _ = q_nope.shape
+        width = page_table_1.shape[-1]
+        if num_tokens == 0:
+            return q_nope.new_empty((0, num_heads, v_head_dim))
+        if width == 0:
+            return q_nope.new_zeros((num_tokens, num_heads, v_head_dim))
+        if lengths is not None and lengths.shape[0] != num_tokens:
+            lengths = None
+
+        kv_splits: Optional[int] = None
+        if self.num_splits == 1:
+            kv_splits = 1
+        elif self._is_h20_sm90:
+            kv_splits = _h20_decode_kv_splits(
+                num_tokens, num_heads, width, self._h20_num_sms, _PREFERRED_BLOCK_K
+            )
 
         stream_id = int(torch.cuda.current_stream(q_nope.device).cuda_stream)
         workspace = self._triton_sparse_mla_workspaces.setdefault(stream_id, [])
         return triton_sparse_mla_decode_splitk(
             q_nope=q_nope,
             q_rope=q_rope,
-            kv=kv_cache,
+            kv=kv_cache if kv_cache.dim() == 3 else kv_cache.unsqueeze(1),
             indices=page_table_1.unsqueeze(1),
             sm_scale=sm_scale,
             d_v=v_head_dim,
+            kv_splits=kv_splits,
             workspace=workspace,
+            lengths=lengths,
+            attn_sink=attn_sink,
+            # Treat per-row lengths as a hard scan bound, matching FlashMLA.
+            lengths_tail_invalid=lengths is None,
         ).squeeze(0)
 
     def _forward_triton_dcp(
